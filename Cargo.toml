@@ -3,8 +3,8 @@ name = "clipdird"
 description = "Wayland clipboard manager daemon"
 version = "0.0.1"
 edition = "2024"
-
 license = "MIT"
+repository = "https://github.com/hashworks/clipdird"
 
 [package.metadata.gitleaks]
 version = "8.30.1"
