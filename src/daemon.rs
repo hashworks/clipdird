@@ -525,6 +525,66 @@ impl Daemon {
             }
         }
     }
+
+    /// Incremental reconcile from inotify event paths: touch only the entries
+    /// the events name, using the paths themselves (no directory scans). A
+    /// full `reconcile` runs hourly as a backstop for missed events.
+    pub fn reconcile_paths(&self, paths: &[std::path::PathBuf]) {
+        for p in paths {
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
+            if name.starts_with('.') {
+                // write scratch (ours: .tmp.*, sync tools: .syncthing.*.tmp);
+                // the final rename arrives as its own event
+                continue;
+            }
+            if let Some(us) = store::EntryName::parse_sidecar(name) {
+                self.refresh_sidecar_preview(us, p);
+                continue;
+            }
+            let Some(name) = store::EntryName::parse(name) else {
+                // foreign files are ignored by the store format
+                continue;
+            };
+            let us = name.us;
+            if p.exists() {
+                // Replace any stale metadata for this us (modified in place).
+                match index::load_meta(&self.cfg.store.path, &name, false) {
+                    Ok(meta) => {
+                        let mut idx = self.index_lock();
+                        idx.remove(us);
+                        idx.insert(meta);
+                    }
+                    Err(e) => tracing::debug!("skipping {}: {e}", name.file_name()),
+                }
+            } else {
+                let mut idx = self.index_lock();
+                if idx.remove(us).is_some() {
+                    drop(idx);
+                    self.cache_lock().invalidate(us);
+                }
+            }
+        }
+    }
+
+    /// Update an entry's preview from a freshly written OCR sidecar.
+    fn refresh_sidecar_preview(&self, us: u64, sidecar: &Path) {
+        let text = match fs::read_to_string(sidecar) {
+            Ok(t) => t,
+            Err(_) => return,
+        };
+        let preview: String = text
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(96)
+            .collect();
+        let mut idx = self.index_lock();
+        if let Some(meta) = idx.get_mut(us) {
+            meta.preview = preview;
+        }
+    }
 }
 
 /// Map an entry extension to the MIME type we offer when serving.
@@ -998,23 +1058,33 @@ fn store_watch_loop(daemon: Arc<Daemon>) -> anyhow::Result<()> {
     let mut watcher = notify::recommended_watcher(tx)?;
     watcher.watch(&daemon.cfg.store.path, notify::RecursiveMode::NonRecursive)?;
     // Coalesce bursts (sync tools drop many files at once): handle at most
-    // once per 250 ms, and always once after quiet.
-    let mut pending = false;
-    let mut last = std::time::Instant::now() - Duration::from_secs(10);
+    // once per 250 ms, and always once after quiet. Event paths drive an
+    // incremental reconcile; a full rescan runs hourly as a backstop.
+    let mut pending: Vec<std::path::PathBuf> = Vec::new();
+    let mut last_full = std::time::Instant::now();
     loop {
-        let timeout = if pending {
-            Duration::from_millis(250).saturating_sub(last.elapsed())
+        let timeout = if pending.is_empty() {
+            Duration::from_secs(3600).saturating_sub(last_full.elapsed())
         } else {
-            Duration::from_secs(3600)
+            Duration::from_millis(250)
         };
         match rx.recv_timeout(timeout) {
-            Ok(_event) => pending = true,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if pending {
-                    daemon.reconcile();
-                    pending = false;
+            Ok(Ok(event)) => {
+                // Reads (IN_ACCESS) never change content; reacting to them
+                // loops: reconcile reads the file, which emits the next event.
+                if !matches!(event.kind, notify::EventKind::Access(_)) {
+                    pending.extend(event.paths);
                 }
-                last = std::time::Instant::now();
+            }
+            Ok(Err(_)) => {} // transient watcher error; the periodic full rescan covers us
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if pending.is_empty() {
+                    daemon.reconcile();
+                    last_full = std::time::Instant::now();
+                } else {
+                    daemon.reconcile_paths(&pending);
+                    pending.clear();
+                }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
         }
@@ -1164,6 +1234,23 @@ mod tests {
         // externally remove it
         std::fs::remove_file(dir.path().join("1700000000000000.txt")).unwrap();
         d.reconcile();
+        let resp = handle_request(&d, IpcRequest::List { format: "plain".into(), limit: None });
+        assert!(resp.lines.unwrap().is_empty());
+    }
+
+    #[test]
+    fn reconcile_paths_incremental() {
+        let (dir, d) = test_daemon();
+        let path = dir.path().join("1700000000000000.txt");
+        std::fs::write(&path, b"synced in").unwrap();
+        d.reconcile_paths(&[path.clone()]);
+        let resp = handle_request(&d, IpcRequest::List { format: "plain".into(), limit: None });
+        assert!(resp.lines.unwrap().iter().any(|l| l.contains("synced in")));
+        // ambiguous events fall back to a full rescan
+        d.reconcile_paths(&[dir.path().join("unrecognized-name")]);
+        // external removal is picked up incrementally
+        std::fs::remove_file(&path).unwrap();
+        d.reconcile_paths(&[path]);
         let resp = handle_request(&d, IpcRequest::List { format: "plain".into(), limit: None });
         assert!(resp.lines.unwrap().is_empty());
     }
