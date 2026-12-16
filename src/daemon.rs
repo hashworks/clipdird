@@ -116,6 +116,10 @@ pub struct Daemon {
     /// blake3 hash of the selection we currently serve — suppresses re-storing
     /// our own select action echoing back through the watcher.
     served: Mutex<Option<Hash16>>,
+    /// blake3 hash of the payload last seen by the capture pipeline. Repeated
+    /// selection re-asserts of unchanged content (common from some apps) must
+    /// not pay the secret scan / store pipeline again.
+    last_capture: Mutex<Option<Hash16>>,
     pub watcher_ok: AtomicBool,
     pub started_at: std::time::SystemTime,
 }
@@ -148,6 +152,7 @@ impl Daemon {
             secrets: Mutex::new(secret_ring),
             engine,
             served: Mutex::new(None),
+            last_capture: Mutex::new(None),
             watcher_ok: AtomicBool::new(false),
             started_at: std::time::SystemTime::now(),
         })
@@ -195,6 +200,11 @@ impl Daemon {
             tracing::debug!("suppressing self-captured selection");
             return Captured::Skipped;
         }
+        if self.last_capture.lock().unwrap().as_ref() == Some(&hash) {
+            tracing::debug!("skipping consecutive duplicate capture");
+            return Captured::Skipped;
+        }
+        *self.last_capture.lock().unwrap() = Some(hash);
 
         // Secret detection runs here, before any disk write. On a hit the
         // entry goes to the in-memory secret ring; nothing touches the disk.
@@ -1074,6 +1084,21 @@ mod tests {
             Captured::Secret { id, reason, .. } => (id, reason),
             other => panic!("expected Secret, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn consecutive_duplicate_captures_skipped_cheaply() {
+        let (_dir, d) = test_daemon();
+        let payload = "x".repeat(600_000).into_bytes();
+        assert!(matches!(d.capture(payload.clone(), false), Captured::Stored(_)));
+        // Same content re-asserted: must skip before the scan/write pipeline.
+        assert!(matches!(d.capture(payload.clone(), false), Captured::Skipped));
+        assert!(matches!(d.capture(payload.clone(), false), Captured::Skipped));
+        // A different payload breaks the streak and is stored.
+        assert!(matches!(d.capture(b"other".to_vec(), false), Captured::Stored(_)));
+        // Re-copying the earlier big payload again is a fresh capture.
+        assert!(matches!(d.capture(payload, false), Captured::Stored(_)));
+        assert_eq!(store::scan(&d.cfg.store.path).unwrap().len(), 2);
     }
 
     #[test]

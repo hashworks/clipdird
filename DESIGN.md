@@ -177,6 +177,11 @@ index.
   directory regardless of filename format (so foreign stores, e.g. clipdir's,
   can be audited), with the same engine and allowlists. Parallel workers via
   `--jobs`.
+- `maintenance hash-purge <hashfile> [--apply]`: purges entries whose whole
+  payload or any whitespace-delimited token (plus OCR sidecar text) hashes to
+  a listed SHA-256. Hash file: one hex hash (full or prefix) per line, `#`
+  comments. Catches secrets the rule engine cannot know (e.g. passwords from
+  a personal password hash list).
 - `maintenance prune`: retention enforcement.
 - `maintenance ocr`: OCR sidecar backfill, parallel via `--jobs`.
 

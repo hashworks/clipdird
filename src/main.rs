@@ -100,6 +100,15 @@ enum MaintenanceCmd {
         #[arg(long)]
         apply: bool,
     },
+    /// Purge entries matching a SHA-256 hash list (one hex hash or prefix
+    /// per line, `#` comments); matches whole payloads and text lines
+    HashPurge {
+        /// File with SHA-256 hex hashes of content to purge
+        #[arg(value_name = "FILE")]
+        hash_file: std::path::PathBuf,
+        #[arg(long)]
+        apply: bool,
+    },
     /// Scan the whole store for secrets; --apply purges flagged files
     SecretScan {
         #[arg(long)]
@@ -341,6 +350,24 @@ fn config_cmd(override_path: &Option<std::path::PathBuf>, force: bool) -> anyhow
 fn maintenance_cmd(cfg: &Config, cmd: MaintenanceCmd) -> anyhow::Result<()> {
     use maintenance::*;
     match cmd {
+        MaintenanceCmd::HashPurge { hash_file, apply } => {
+            let store = ensure_store(cfg, apply)?;
+            let hashes = maintenance::load_hash_file(&hash_file)?;
+            let r = hash_purge(&store, &hashes, apply)?;
+            println!(
+                "{} files scanned, {} matches{}",
+                r.entries,
+                r.matches.len(),
+                if apply { " purged" } else { " (dry run, use --apply)" }
+            );
+            for f in &r.matches {
+                println!("  {f}");
+            }
+            if apply {
+                notify_daemon_reload();
+            }
+            Ok(())
+        }
         MaintenanceCmd::Dedupe { apply } => {
             let store = ensure_store(cfg, apply)?;
             let r = dedupe(&store, apply)?;

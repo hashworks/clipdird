@@ -67,6 +67,89 @@ pub fn dedupe(store: &Path, apply: bool) -> anyhow::Result<DedupeReport> {
 }
 
 #[derive(Debug, Default)]
+pub struct HashPurgeReport {
+    pub entries: usize,
+    pub matches: Vec<String>, // file names
+}
+
+/// Load a hash list: one hex SHA-256 (full or prefix) per line; `#` comments
+/// and `sha256:` prefixes are accepted, empty lines ignored.
+pub fn load_hash_file(path: &Path) -> anyhow::Result<Vec<String>> {
+    let text = fs::read_to_string(path)?;
+    Ok(text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| {
+            l.strip_prefix("sha256:")
+                .unwrap_or(l)
+                .to_ascii_lowercase()
+        })
+        .collect())
+}
+
+fn hex_sha256(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hash_list_matches(hashes: &[String], hex: &str) -> bool {
+    hashes.iter().any(|h| hex.starts_with(h.as_str()))
+}
+
+/// Purge entries whose content hashes to a listed SHA-256: the whole payload
+/// or any whitespace-delimited token (plus OCR sidecar text). Catches secrets the rule
+/// engine cannot know, e.g. passwords from a personal password hash list.
+pub fn hash_purge(store: &Path, hashes: &[String], apply: bool) -> anyhow::Result<HashPurgeReport> {
+    anyhow::ensure!(
+        !hashes.is_empty(),
+        "empty hash list; nothing would be purged"
+    );
+    let mut report = HashPurgeReport::default();
+    let mut files: Vec<String> = Vec::new();
+    for e in fs::read_dir(store)? {
+        let e = e?;
+        if e.file_type()?.is_file() {
+            files.push(e.file_name().to_string_lossy().into_owned());
+        }
+    }
+    files.sort_unstable();
+    report.entries = files.len();
+    for file_name in files {
+        let path = store.join(&file_name);
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("clipdird: skipping unreadable file {file_name}: {e}");
+                continue;
+            }
+        };
+        let mut candidates = vec![hex_sha256(&bytes)];
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            candidates.extend(
+                text.split_whitespace()
+                    .filter(|t| !t.is_empty())
+                    .map(|t| hex_sha256(t.as_bytes())),
+            );
+        }
+        if candidates.iter().any(|h| hash_list_matches(hashes, h)) {
+            report.matches.push(file_name.clone());
+            if apply {
+                fs::remove_file(&path)?;
+                if EntryName::parse_sidecar(&file_name).is_some() {
+                    // sidecar purged directly; nothing else to clean
+                } else if let Some(name) = EntryName::parse(&file_name) {
+                    let sidecar = store.join(EntryName::new_name(name.us, "ocr.txt"));
+                    let _ = fs::remove_file(sidecar);
+                }
+            }
+        }
+    }
+    Ok(report)
+}
+
+#[derive(Debug, Default)]
 pub struct SecretScanReport {
     pub entries: usize,
     pub findings: Vec<(String, Vec<String>)>, // (file name, rule ids)
@@ -415,6 +498,38 @@ mod tests {
             .collect();
         let r = secret_scan(&store, &engine, &[hex[..16].to_string()], 0, false).unwrap();
         assert!(r.findings.is_empty());
+    }
+
+    #[test]
+    fn hash_purge_matches_payload_and_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().to_path_buf();
+        write_entry(&store, b"hunter2").unwrap();
+        write_entry(&store, b"password: hunter2\nnormal line").unwrap();
+        write_entry(&store, b"harmless").unwrap();
+        fs::write(store.join("1797104206224700.ocr.txt"), b"token: hunter2").unwrap();
+        let pw_hex = hex_sha256(b"hunter2");
+        let hash_file = dir.path().join("hashes.txt");
+        fs::write(&hash_file, format!("# personal pws\nsha256:{pw_hex}\n")).unwrap();
+        let hashes = load_hash_file(&hash_file).unwrap();
+        assert_eq!(hashes, vec![pw_hex]);
+
+        let dry = hash_purge(&store, &hashes, false).unwrap();
+        assert_eq!(dry.matches.len(), 3);
+        assert!(store.join("1797104206224700.ocr.txt").exists());
+
+        hash_purge(&store, &hashes, true).unwrap();
+        assert!(store::scan(&store).unwrap().iter().all(|n| {
+            let b = fs::read(store.join(n.file_name())).unwrap();
+            b == b"harmless"
+        }));
+        assert!(!store.join("1797104206224700.ocr.txt").exists());
+    }
+
+    #[test]
+    fn hash_purge_rejects_empty_list() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(hash_purge(dir.path(), &[], false).is_err());
     }
 
     #[test]
