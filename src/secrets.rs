@@ -10,7 +10,8 @@
 //! - gitleaks scans line-by-line; we scan whole text with `(?m)`-prefixed
 //!   regexes so `^`/`$` behave like line anchors.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use regex::{Regex, RegexBuilder};
@@ -62,9 +63,21 @@ pub struct Finding {
 struct CompiledRule {
     id: String,
     description: String,
-    regex: Regex,
+    /// Eagerly compiled; `Some` only for keyword-less (always-on) rules.
+    regex: OnceLock<Regex>,
+    /// Keyword-gated rules hold their pattern; the regex compiles on first
+    /// keyword hit and is released after the scan. Retaining every gitleaks
+    /// NFA costs ~600 MiB RSS.
+    lazy: Option<LazySlot>,
     entropy: Option<f64>,
     secret_group: usize,
+}
+
+struct LazySlot {
+    pattern: String,
+    slot: Mutex<Option<Regex>>,
+    /// Set on first failed compile; the rule is then skipped permanently.
+    failed: AtomicBool,
 }
 
 pub struct Engine {
@@ -111,7 +124,7 @@ impl Engine {
                         skipped_rules: usize::MAX,
                     },
                     usize::MAX,
-                )
+                );
             }
         };
 
@@ -140,28 +153,40 @@ impl Engine {
         let mut pattern_rules: Vec<Vec<usize>> = Vec::new();
 
         for def in &cfg.rule_defs {
-            let Some(def_regex) = &def.regex else { continue };
+            let Some(def_regex) = &def.regex else {
+                continue;
+            };
             let pattern = if def_regex.starts_with("(?") {
                 def_regex.clone()
             } else {
                 format!("(?m){def_regex}")
             };
-            let Some(regex) = compile_with_go_brace_fallback(&pattern) else {
-                skipped += 1;
-                continue;
-            };
-            let rule = CompiledRule {
+            let mut rule = CompiledRule {
                 id: def.id.clone(),
                 description: def.description.clone(),
-                regex,
+                regex: OnceLock::new(),
+                lazy: None,
                 entropy: (def.entropy != 0.0).then_some(def.entropy),
                 secret_group: def.secret_group,
             };
             if def.keywords.is_empty() {
+                let Some(regex) = compile_with_go_brace_fallback(&pattern) else {
+                    skipped += 1;
+                    continue;
+                };
+                let rule = rule;
+                let _ = rule.regex.set(regex);
                 always_on.push(rule);
                 continue;
             }
+            // keyword-gated: pattern kept, regex compiled on demand
             let rule_idx = kw_rules.len();
+            rule.lazy = Some(LazySlot {
+                pattern,
+                slot: Mutex::new(None),
+                failed: AtomicBool::new(false),
+            });
+            kw_rules.push(rule);
             for kw in &def.keywords {
                 let kw = kw.to_lowercase();
                 let pos = match kw_patterns.iter().position(|p| p == &kw) {
@@ -174,7 +199,6 @@ impl Engine {
                 };
                 pattern_rules[pos].push(rule_idx);
             }
-            kw_rules.push(rule);
         }
 
         let ac = (!kw_patterns.is_empty()).then(|| {
@@ -205,7 +229,9 @@ impl Engine {
     }
 
     fn rules_from_keyword_hits(&self, text: &str) -> Vec<usize> {
-        let Some(ac) = &self.ac else { return Vec::new() };
+        let Some(ac) = &self.ac else {
+            return Vec::new();
+        };
         let mut hits = Vec::new();
         for m in ac.find_iter(text) {
             if let Some(rule_idxs) = self.pattern_rules.get(m.pattern().as_usize()) {
@@ -226,8 +252,8 @@ impl Engine {
         let window = truncate_chars(text, self.scan_max_bytes);
 
         let mut findings = Vec::new();
-        let scan_rule = |rule: &CompiledRule, findings: &mut Vec<Finding>| -> bool {
-            for c in rule.regex.captures_iter(window) {
+        let scan_rule = |rule: &CompiledRule, regex: &Regex, findings: &mut Vec<Finding>| -> bool {
+            for c in regex.captures_iter(window) {
                 let whole = c.get(0).map_or("", |g| g.as_str()).to_string();
                 let groups: Vec<String> = c
                     .iter()
@@ -241,10 +267,7 @@ impl Engine {
                         _ => continue, // gitleaks: missing group -> skip finding
                     }
                 } else {
-                    groups
-                        .into_iter()
-                        .find(|s| !s.is_empty())
-                        .unwrap_or(whole)
+                    groups.into_iter().find(|s| !s.is_empty()).unwrap_or(whole)
                 };
                 if self
                     .stopwords
@@ -257,9 +280,10 @@ impl Engine {
                     continue;
                 }
                 if let Some(threshold) = rule.entropy
-                    && shannon_entropy(&secret) <= threshold {
-                        continue;
-                    }
+                    && shannon_entropy(&secret) <= threshold
+                {
+                    continue;
+                }
                 findings.push(Finding {
                     rule_id: rule.id.clone(),
                     description: rule.description.clone(),
@@ -271,12 +295,32 @@ impl Engine {
         };
 
         for rule in &self.always_on {
-            scan_rule(rule, &mut findings);
+            if let Some(regex) = rule.regex.get() {
+                scan_rule(rule, regex, &mut findings);
+            }
         }
         for rule_idx in self.rules_from_keyword_hits(window) {
-            if let Some(rule) = self.kw_rules.get(rule_idx) {
-                scan_rule(rule, &mut findings);
+            let Some(rule) = self.kw_rules.get(rule_idx) else {
+                continue;
+            };
+            let Some(lazy) = &rule.lazy else { continue };
+            if lazy.failed.load(Ordering::Relaxed) {
+                continue;
             }
+            let mut guard = lazy.slot.lock().unwrap();
+            if guard.is_none() {
+                let Some(regex) = compile_with_go_brace_fallback(&lazy.pattern) else {
+                    lazy.failed.store(true, Ordering::Relaxed);
+                    tracing::warn!(rule = %rule.id, "secret rule failed to compile, skipping");
+                    continue;
+                };
+                *guard = Some(regex);
+            }
+            let Some(regex) = guard.as_ref() else {
+                continue;
+            };
+            scan_rule(rule, regex, &mut findings);
+            *guard = None;
         }
 
         if findings.is_empty() && self.entropy_heuristic {
@@ -344,9 +388,8 @@ impl Engine {
             )
         } else {
             (
-                std::fs::read_to_string(&cfg.rules_path).map_err(|e| {
-                    anyhow::anyhow!("reading rules_path {}: {e}", cfg.rules_path)
-                })?,
+                std::fs::read_to_string(&cfg.rules_path)
+                    .map_err(|e| anyhow::anyhow!("reading rules_path {}: {e}", cfg.rules_path))?,
                 "custom rules_path",
             )
         };
@@ -366,7 +409,10 @@ impl Engine {
 /// literal brace; the Rust regex crate rejects it. Escape those braces and
 /// retry when a gitleaks pattern hits this incompatibility.
 fn compile_with_go_brace_fallback(pattern: &str) -> Option<Regex> {
-    if let Ok(re) = RegexBuilder::new(pattern).size_limit(REGEX_SIZE_LIMIT).build() {
+    if let Ok(re) = RegexBuilder::new(pattern)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .build()
+    {
         return Some(re);
     }
     let mut fixed = String::with_capacity(pattern.len() + 8);
@@ -386,13 +432,18 @@ fn compile_with_go_brace_fallback(pattern: &str) -> Option<Regex> {
         }
         i += 1;
     }
-    RegexBuilder::new(&fixed).size_limit(REGEX_SIZE_LIMIT).build().ok()
+    RegexBuilder::new(&fixed)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .build()
+        .ok()
 }
 
 const REGEX_SIZE_LIMIT: usize = 50 * 1024 * 1024;
 
 fn valid_repetition(rest: &str) -> bool {
-    let Some(r) = rest.strip_prefix('{') else { return false };
+    let Some(r) = rest.strip_prefix('{') else {
+        return false;
+    };
     let digits = |s: &str| s.bytes().take_while(|b| b.is_ascii_digit()).count();
     let n = digits(r);
     if n == 0 {
@@ -565,11 +616,12 @@ regex = '''EXAMPLE-[0-9]{8}'''
         let gh = "ghp_OhbVrpoiVgRV5IfLBcbfnoGMbJmTPSIAoCLr";
         let f = e.scan(gh);
         assert!(f.iter().any(|f| f.rule_id.starts_with("github")), "{f:?}");
-        assert!(e.scan("commit 3a4f5b6c7d8e9f0a1b2c3d4e5f60718293a4b5c6").is_empty());
+        assert!(
+            e.scan("commit 3a4f5b6c7d8e9f0a1b2c3d4e5f60718293a4b5c6")
+                .is_empty()
+        );
     }
 }
-
-
 
 #[test]
 fn go_brace_patterns_compile() {

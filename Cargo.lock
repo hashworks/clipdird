@@ -194,7 +194,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "clipdird"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "aho-corasick",
  "anyhow",

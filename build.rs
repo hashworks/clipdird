@@ -1,6 +1,6 @@
 use std::env;
-use std::io::Read;
 use std::fs;
+use std::io::Read;
 use std::path::PathBuf;
 
 use sha2::{Digest, Sha256};

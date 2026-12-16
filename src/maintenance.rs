@@ -8,7 +8,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::config::Config;
-use crate::index::{hash_bytes, Hash16};
+use crate::index::{Hash16, hash_bytes};
 use crate::secrets;
 use crate::store;
 use crate::store::EntryName;
@@ -80,11 +80,7 @@ pub fn load_hash_file(path: &Path) -> anyhow::Result<Vec<String>> {
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(|l| {
-            l.strip_prefix("sha256:")
-                .unwrap_or(l)
-                .to_ascii_lowercase()
-        })
+        .map(|l| l.strip_prefix("sha256:").unwrap_or(l).to_ascii_lowercase())
         .collect())
 }
 
@@ -182,31 +178,35 @@ pub fn secret_scan(
     let store_path = store.to_path_buf();
     std::thread::scope(|scope| {
         for _ in 0..workers.max(1) {
-            scope.spawn(|| loop {
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if i >= files.len() {
-                    break;
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= files.len() {
+                        break;
+                    }
+                    let file_name = &files[i];
+                    let path = store_path.join(file_name);
+                    let Ok(bytes) = fs::read(&path) else { continue };
+                    let hash_hex: String = hash_bytes(&bytes)
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect();
+                    if allow_hashes
+                        .iter()
+                        .any(|h| hash_hex.starts_with(h.as_str()))
+                    {
+                        continue;
+                    }
+                    let Ok(text) = std::str::from_utf8(&bytes) else {
+                        continue; // rules are text-based; binary entries carry no hint
+                    };
+                    let rule_ids: Vec<String> =
+                        engine.scan(text).into_iter().map(|f| f.rule_id).collect();
+                    if rule_ids.is_empty() {
+                        continue;
+                    }
+                    findings.lock().unwrap().push((file_name.clone(), rule_ids));
                 }
-                let file_name = &files[i];
-                let path = store_path.join(file_name);
-                let Ok(bytes) = fs::read(&path) else { continue };
-                let hash_hex: String =
-                    hash_bytes(&bytes).iter().map(|b| format!("{b:02x}")).collect();
-                if allow_hashes.iter().any(|h| hash_hex.starts_with(h.as_str())) {
-                    continue;
-                }
-                let Ok(text) = std::str::from_utf8(&bytes) else {
-                    continue; // rules are text-based; binary entries carry no hint
-                };
-                let rule_ids: Vec<String> =
-                    engine.scan(text).into_iter().map(|f| f.rule_id).collect();
-                if rule_ids.is_empty() {
-                    continue;
-                }
-                findings
-                    .lock()
-                    .unwrap()
-                    .push((file_name.clone(), rule_ids));
             });
         }
     });
@@ -228,7 +228,12 @@ pub struct PruneReport {
     pub removed: Vec<String>,
 }
 
-pub fn prune(store: &Path, max_entries: usize, max_age_days: u64, apply: bool) -> anyhow::Result<PruneReport> {
+pub fn prune(
+    store: &Path,
+    max_entries: usize,
+    max_age_days: u64,
+    apply: bool,
+) -> anyhow::Result<PruneReport> {
     let mut report = PruneReport::default();
     let (names, _skipped) = scan_with_skipped_count(store)?; // newest first
     report.entries = names.len();
@@ -324,24 +329,28 @@ pub fn ocr_backfill(store: &Path, cmd: &str, workers: usize) -> anyhow::Result<O
     let store_path = store.to_path_buf();
     std::thread::scope(|scope| {
         for _ in 0..workers.max(1) {
-            scope.spawn(|| loop {
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if i >= targets.len() {
-                    break;
-                }
-                let name = targets[i];
-                let sidecar = store_path.join(format!("{}.ocr.txt", name.us));
-                if sidecar.exists() {
-                    continue;
-                }
-                let Ok(bytes) = fs::read(store_path.join(name.file_name())) else { continue };
-                match run_ocr(cmd, &bytes) {
-                    Ok(text) => {
-                        if fs::write(&sidecar, text).is_ok() {
-                            written.lock().unwrap().push(name.file_name());
-                        }
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= targets.len() {
+                        break;
                     }
-                    Err(e) => eprintln!("clipdird: ocr failed for {}: {e}", name.file_name()),
+                    let name = targets[i];
+                    let sidecar = store_path.join(format!("{}.ocr.txt", name.us));
+                    if sidecar.exists() {
+                        continue;
+                    }
+                    let Ok(bytes) = fs::read(store_path.join(name.file_name())) else {
+                        continue;
+                    };
+                    match run_ocr(cmd, &bytes) {
+                        Ok(text) => {
+                            if fs::write(&sidecar, text).is_ok() {
+                                written.lock().unwrap().push(name.file_name());
+                            }
+                        }
+                        Err(e) => eprintln!("clipdird: ocr failed for {}: {e}", name.file_name()),
+                    }
                 }
             });
         }
@@ -394,7 +403,10 @@ fn scan_with_skipped_count_filter(
 
 /// Notify a running daemon that the store changed on disk (best effort).
 pub fn notify_daemon_reload() {
-    let resp = crate::daemon::request(&crate::daemon::socket_path(), &crate::daemon::IpcRequest::Reload);
+    let resp = crate::daemon::request(
+        &crate::daemon::socket_path(),
+        &crate::daemon::IpcRequest::Reload,
+    );
     if let Err(e) = resp {
         tracing::debug!("daemon reload notify skipped: {e}");
     }
@@ -412,8 +424,9 @@ pub fn engine_from_config(cfg: &Config) -> anyhow::Result<secrets::Engine> {
 /// Resolve the store dir for offline commands (create it only for writes).
 pub fn ensure_store(cfg: &Config, create: bool) -> anyhow::Result<PathBuf> {
     if create {
-        fs::create_dir_all(&cfg.store.path)
-            .map_err(|e| anyhow::anyhow!("creating store directory {}: {e}", cfg.store.path.display()))?;
+        fs::create_dir_all(&cfg.store.path).map_err(|e| {
+            anyhow::anyhow!("creating store directory {}: {e}", cfg.store.path.display())
+        })?;
     }
     Ok(cfg.store.path.clone())
 }
@@ -447,7 +460,11 @@ mod tests {
         let r = dedupe(&store, false).unwrap();
         assert_eq!(r.entries, 3);
         assert_eq!(r.duplicates.len(), 1);
-        assert_eq!(store::scan(&store).unwrap().len(), 3, "dry run removes nothing");
+        assert_eq!(
+            store::scan(&store).unwrap().len(),
+            3,
+            "dry run removes nothing"
+        );
     }
 
     #[test]
@@ -571,7 +588,13 @@ mod tests {
         let sidecar = std::fs::read_to_string(
             std::fs::read_dir(&store)
                 .unwrap()
-                .find(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".ocr.txt"))
+                .find(|e| {
+                    e.as_ref()
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .ends_with(".ocr.txt")
+                })
                 .unwrap()
                 .unwrap()
                 .path(),
@@ -584,7 +607,11 @@ mod tests {
     fn secret_scan_covers_foreign_file_names() {
         let dir = tempfile::tempdir().unwrap();
         // clipdir-style microsecond names: invalid as clipdird entries, still scanned
-        fs::write(dir.path().join("1797103455055909.txt"), b"AKIAJ7X3Q5W6L4R2T3Y6").unwrap();
+        fs::write(
+            dir.path().join("1797103455055909.txt"),
+            b"AKIAJ7X3Q5W6L4R2T3Y6",
+        )
+        .unwrap();
         let cfg = Config::load(None).unwrap();
         let engine = engine_from_config(&cfg).unwrap();
         let r = secret_scan(dir.path(), &engine, &[], 0, false).unwrap();

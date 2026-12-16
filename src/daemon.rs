@@ -10,9 +10,9 @@
 //! Degradation: without a compositor the daemon still serves IPC (list/status);
 //! select fails with a clear error. Store dir is created at startup.
 
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::fs;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -102,7 +102,11 @@ impl SecretRing {
 #[derive(Debug)]
 pub enum Captured {
     Stored(EntryMeta),
-    Secret { id: String, reason: String, size: usize },
+    Secret {
+        id: String,
+        reason: String,
+        size: usize,
+    },
     Skipped,
 }
 
@@ -265,7 +269,11 @@ impl Daemon {
     fn detect_secret(&self, bytes: &[u8], hash: Hash16, offered_hint: bool) -> Option<Captured> {
         let sec = &self.cfg.secrets;
         let hex_hash: String = hash.iter().map(|b| format!("{b:02x}")).collect();
-        if sec.allow_hashes.iter().any(|h| hex_hash.starts_with(h.as_str())) {
+        if sec
+            .allow_hashes
+            .iter()
+            .any(|h| hex_hash.starts_with(h.as_str()))
+        {
             return None; // explicitly allowlisted content
         }
 
@@ -279,9 +287,10 @@ impl Daemon {
         }
         if findings.is_empty()
             && let Some(engine) = &self.engine
-                && let Ok(text) = std::str::from_utf8(bytes) {
-                    findings = engine.scan(text);
-                }
+            && let Ok(text) = std::str::from_utf8(bytes)
+        {
+            findings = engine.scan(text);
+        }
         let f = findings.into_iter().next()?;
 
         if bytes.len() > sec.ring_max_entry_bytes {
@@ -333,18 +342,18 @@ impl Daemon {
                     return;
                 }
             };
-            if child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(&bytes)
-                .is_err()
-            {
+            if child.stdin.take().unwrap().write_all(&bytes).is_err() {
                 tracing::debug!("ocr command closed stdin early");
                 return;
             }
             let mut out = String::new();
-            if child.stdout.take().unwrap().read_to_string(&mut out).is_err() {
+            if child
+                .stdout
+                .take()
+                .unwrap()
+                .read_to_string(&mut out)
+                .is_err()
+            {
                 tracing::debug!("ocr command produced invalid UTF-8");
                 return;
             }
@@ -366,7 +375,10 @@ impl Daemon {
             }
             let sidecar = image_path.with_file_name(format!("{us}.ocr.txt"));
             let tmp = image_path.with_file_name(format!(".tmp.ocr.{us}"));
-            if std::fs::write(&tmp, &text).and_then(|_| std::fs::rename(&tmp, &sidecar)).is_err() {
+            if std::fs::write(&tmp, &text)
+                .and_then(|_| std::fs::rename(&tmp, &sidecar))
+                .is_err()
+            {
                 tracing::warn!("writing ocr sidecar failed");
                 return;
             }
@@ -448,15 +460,21 @@ impl Daemon {
             return Ok(data);
         }
         let path = self.cfg.store.path.join(meta.file_stem_plus_ext());
-        let data = std::fs::read(&path)
-            .map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?;
+        let data =
+            std::fs::read(&path).map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?;
         self.cache_lock().put(meta.us, data.clone(), &path);
         Ok(data)
     }
 
     /// Spawn the serve thread for a selection. Returns after the thread is
     /// launched (serving continues in the background).
-    pub fn spawn_serve(self: &Arc<Self>, ext: String, hash: Hash16, bytes: Vec<u8>, sensitive: bool) {
+    pub fn spawn_serve(
+        self: &Arc<Self>,
+        ext: String,
+        hash: Hash16,
+        bytes: Vec<u8>,
+        sensitive: bool,
+    ) {
         let daemon = Arc::clone(self);
         *self.served.lock().unwrap() = Some(hash);
         std::thread::spawn(move || {
@@ -467,9 +485,7 @@ impl Daemon {
             }
             let source = wl_clipboard_rs::copy::Source::Bytes(bytes.into_boxed_slice());
             let mime = crate::daemon::mime_for_ext(&ext);
-            let result = opts
-                .prepare_copy(source, mime)
-                .and_then(|pc| pc.serve());
+            let result = opts.prepare_copy(source, mime).and_then(|pc| pc.serve());
             match result {
                 Ok(()) => tracing::info!("serve finished (taken over / served out)"),
                 Err(e) => {
@@ -531,7 +547,9 @@ impl Daemon {
     /// full `reconcile` runs hourly as a backstop for missed events.
     pub fn reconcile_paths(&self, paths: &[std::path::PathBuf]) {
         for p in paths {
-            let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
             if name.starts_with('.') {
                 // write scratch (ours: .tmp.*, sync tools: .syncthing.*.tmp);
                 // the final rename arrives as its own event
@@ -755,7 +773,9 @@ pub fn handle_request(daemon: &Arc<Daemon>, req: IpcRequest) -> IpcResponse {
             };
             let meta = daemon.index_lock().get(us).cloned();
             let Some(meta) = meta else {
-                return IpcResponse::err(format!("entry {id} not found (may have been synced away)"));
+                return IpcResponse::err(format!(
+                    "entry {id} not found (may have been synced away)"
+                ));
             };
             let bytes = match daemon.load_bytes(&meta) {
                 Ok(b) => b,
@@ -790,7 +810,13 @@ pub(crate) fn secret_desc_display(e: &SecretEntry, sec: &crate::config::SecretsC
     };
     match text {
         Some(t) => {
-            let t = t.lines().next().unwrap_or("").chars().take(200).collect::<String>();
+            let t = t
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(200)
+                .collect::<String>();
             if t.is_empty() {
                 head
             } else {
@@ -831,7 +857,11 @@ pub(crate) fn plain_line(m: &EntryMeta) -> String {
         "{}  {}  {}",
         index::iso_timestamp(m.us),
         describe(m),
-        if m.preview.is_empty() { "-".into() } else { m.preview.clone() }
+        if m.preview.is_empty() {
+            "-".into()
+        } else {
+            m.preview.clone()
+        }
     )
 }
 
@@ -894,9 +924,10 @@ pub(crate) fn humansize(n: u64) -> String {
 
 pub fn socket_path() -> PathBuf {
     if let Ok(x) = std::env::var("CLIPDIRD_SOCKET")
-        && !x.is_empty() {
-            return PathBuf::from(x);
-        }
+        && !x.is_empty()
+    {
+        return PathBuf::from(x);
+    }
     let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
     Path::new(&runtime).join("clipdird.sock")
 }
@@ -906,12 +937,15 @@ fn bind_socket(path: &Path) -> anyhow::Result<UnixListener> {
     // Stale socket: a connect attempt fails → unlink and rebind.
     if path.exists() {
         if UnixStream::connect(path).is_ok() {
-            anyhow::bail!("another clipdird daemon is already listening on {}", path.display());
+            anyhow::bail!(
+                "another clipdird daemon is already listening on {}",
+                path.display()
+            );
         }
         let _ = std::fs::remove_file(path);
     }
-    let listener = UnixListener::bind(path)
-        .map_err(|e| anyhow::anyhow!("binding {}: {e}", path.display()))?;
+    let listener =
+        UnixListener::bind(path).map_err(|e| anyhow::anyhow!("binding {}: {e}", path.display()))?;
     // User-only access (0600); $XDG_RUNTIME_DIR is 0700 anyway on systemd.
     let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     Ok(listener)
@@ -989,10 +1023,7 @@ fn watch_loop(daemon: Arc<Daemon>, primary: bool) {
     }
 }
 
-fn handle_clip_event(
-    daemon: &Arc<Daemon>,
-    event: ClipEvent<'_>,
-) -> anyhow::Result<()> {
+fn handle_clip_event(daemon: &Arc<Daemon>, event: ClipEvent<'_>) -> anyhow::Result<()> {
     use wl_clipboard_rs::watch::ClipboardEvent as E;
     match event {
         E::Cleared { .. } => Ok(()), // nothing to store
@@ -1133,7 +1164,9 @@ mod tests {
         test_daemon_with(|_| {})
     }
 
-    fn test_daemon_with(f: impl FnOnce(&mut crate::config::Config)) -> (tempfile::TempDir, Arc<Daemon>) {
+    fn test_daemon_with(
+        f: impl FnOnce(&mut crate::config::Config),
+    ) -> (tempfile::TempDir, Arc<Daemon>) {
         let mut cfg = crate::config::Config::load(None).unwrap();
         let dir = tempfile::tempdir().unwrap();
         cfg.store.path = dir.path().to_path_buf();
@@ -1160,12 +1193,24 @@ mod tests {
     fn consecutive_duplicate_captures_skipped_cheaply() {
         let (_dir, d) = test_daemon();
         let payload = "x".repeat(600_000).into_bytes();
-        assert!(matches!(d.capture(payload.clone(), false), Captured::Stored(_)));
+        assert!(matches!(
+            d.capture(payload.clone(), false),
+            Captured::Stored(_)
+        ));
         // Same content re-asserted: must skip before the scan/write pipeline.
-        assert!(matches!(d.capture(payload.clone(), false), Captured::Skipped));
-        assert!(matches!(d.capture(payload.clone(), false), Captured::Skipped));
+        assert!(matches!(
+            d.capture(payload.clone(), false),
+            Captured::Skipped
+        ));
+        assert!(matches!(
+            d.capture(payload.clone(), false),
+            Captured::Skipped
+        ));
         // A different payload breaks the streak and is stored.
-        assert!(matches!(d.capture(b"other".to_vec(), false), Captured::Stored(_)));
+        assert!(matches!(
+            d.capture(b"other".to_vec(), false),
+            Captured::Stored(_)
+        ));
         // Re-copying the earlier big payload again is a fresh capture.
         assert!(matches!(d.capture(payload, false), Captured::Stored(_)));
         assert_eq!(store::scan(&d.cfg.store.path).unwrap().len(), 2);
@@ -1176,7 +1221,13 @@ mod tests {
         let (_dir, d) = test_daemon();
         let m = stored(d.capture(b"hello world\n".to_vec(), false));
         assert_eq!(m.ext, "txt");
-        let resp = handle_request(&d, IpcRequest::List { format: "plain".into(), limit: None });
+        let resp = handle_request(
+            &d,
+            IpcRequest::List {
+                format: "plain".into(),
+                limit: None,
+            },
+        );
         let lines = resp.lines.unwrap();
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("[text, 12 B]  hello world"));
@@ -1188,7 +1239,13 @@ mod tests {
         stored(d.capture(b"same".to_vec(), false));
         stored(d.capture(b"other".to_vec(), false));
         stored(d.capture(b"same".to_vec(), false));
-        let resp = handle_request(&d, IpcRequest::List { format: "json".into(), limit: None });
+        let resp = handle_request(
+            &d,
+            IpcRequest::List {
+                format: "json".into(),
+                limit: None,
+            },
+        );
         assert_eq!(resp.lines.unwrap().len(), 2);
         assert_eq!(store::scan(&d.cfg.store.path).unwrap().len(), 2);
     }
@@ -1200,7 +1257,10 @@ mod tests {
         let bytes = d.load_bytes(&m).unwrap();
         d.spawn_serve(m.ext, m.hash, bytes, false);
         // The watcher will see this echo — capture must skip it.
-        assert!(matches!(d.capture(b"payload".to_vec(), false), Captured::Skipped));
+        assert!(matches!(
+            d.capture(b"payload".to_vec(), false),
+            Captured::Skipped
+        ));
         assert_eq!(store::scan(&d.cfg.store.path).unwrap().len(), 1);
     }
 
@@ -1228,13 +1288,25 @@ mod tests {
         // externally add a file (as a sync tool would)
         std::fs::write(dir.path().join("1700000000000000.txt"), b"synced in").unwrap();
         d.reconcile();
-        let resp = handle_request(&d, IpcRequest::List { format: "plain".into(), limit: None });
+        let resp = handle_request(
+            &d,
+            IpcRequest::List {
+                format: "plain".into(),
+                limit: None,
+            },
+        );
         let lines = resp.lines.unwrap();
         assert!(lines.iter().any(|l| l.contains("synced in")), "{lines:?}");
         // externally remove it
         std::fs::remove_file(dir.path().join("1700000000000000.txt")).unwrap();
         d.reconcile();
-        let resp = handle_request(&d, IpcRequest::List { format: "plain".into(), limit: None });
+        let resp = handle_request(
+            &d,
+            IpcRequest::List {
+                format: "plain".into(),
+                limit: None,
+            },
+        );
         assert!(resp.lines.unwrap().is_empty());
     }
 
@@ -1244,14 +1316,26 @@ mod tests {
         let path = dir.path().join("1700000000000000.txt");
         std::fs::write(&path, b"synced in").unwrap();
         d.reconcile_paths(&[path.clone()]);
-        let resp = handle_request(&d, IpcRequest::List { format: "plain".into(), limit: None });
+        let resp = handle_request(
+            &d,
+            IpcRequest::List {
+                format: "plain".into(),
+                limit: None,
+            },
+        );
         assert!(resp.lines.unwrap().iter().any(|l| l.contains("synced in")));
         // ambiguous events fall back to a full rescan
         d.reconcile_paths(&[dir.path().join("unrecognized-name")]);
         // external removal is picked up incrementally
         std::fs::remove_file(&path).unwrap();
         d.reconcile_paths(&[path]);
-        let resp = handle_request(&d, IpcRequest::List { format: "plain".into(), limit: None });
+        let resp = handle_request(
+            &d,
+            IpcRequest::List {
+                format: "plain".into(),
+                limit: None,
+            },
+        );
         assert!(resp.lines.unwrap().is_empty());
     }
 
@@ -1267,7 +1351,13 @@ mod tests {
         let (sid, _) = secret(d.capture(b"the-secret".to_vec(), true));
         std::thread::sleep(std::time::Duration::from_millis(1100));
         let new = stored(d.capture(b"new-entry".to_vec(), false));
-        let resp = handle_request(&d, IpcRequest::List { format: "plain".into(), limit: None });
+        let resp = handle_request(
+            &d,
+            IpcRequest::List {
+                format: "plain".into(),
+                limit: None,
+            },
+        );
         let lines = resp.lines.unwrap();
         assert_eq!(lines.len(), 3);
         let pos = |needle: &str| lines.iter().position(|l| l.contains(needle)).unwrap();
@@ -1284,12 +1374,21 @@ mod tests {
         assert_eq!(id, "s1");
         assert_eq!(reason, "app-hint");
         assert_eq!(store::scan(&d.cfg.store.path).unwrap().len(), 0);
-        let resp = handle_request(&d, IpcRequest::List { format: "plain".into(), limit: None });
+        let resp = handle_request(
+            &d,
+            IpcRequest::List {
+                format: "plain".into(),
+                limit: None,
+            },
+        );
         let lines = resp.lines.unwrap();
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("[secret"), "{lines:?}");
         assert!(!lines[0].contains("s1"), "plain list omits ring id");
-        assert!(index::iso_timestamp(store::now_us()).starts_with(&lines[0][..10]), "timestamp prefix");
+        assert!(
+            index::iso_timestamp(store::now_us()).starts_with(&lines[0][..10]),
+            "timestamp prefix"
+        );
     }
 
     #[test]
@@ -1319,7 +1418,13 @@ mod tests {
     #[test]
     fn allow_hashes_permits_persisting() {
         let (_dir, d) = test_daemon_with(|c| {
-            c.secrets.allow_hashes = vec![index::hash_bytes(b"known-secret").iter().map(|b| format!("{b:02x}")).collect::<String>()[..16].to_string()];
+            c.secrets.allow_hashes = vec![
+                index::hash_bytes(b"known-secret")
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()[..16]
+                    .to_string(),
+            ];
         });
         let m = stored(d.capture(b"known-secret".to_vec(), true));
         assert_eq!(m.ext, "txt");
@@ -1408,7 +1513,13 @@ mod tests {
             c.secrets.rofi_prefix_chars = 5;
         });
         let _ = secret(d.capture(b"very-secret-content".to_vec(), true));
-        let resp = handle_request(&d, IpcRequest::List { format: "plain".into(), limit: None });
+        let resp = handle_request(
+            &d,
+            IpcRequest::List {
+                format: "plain".into(),
+                limit: None,
+            },
+        );
         let line = &resp.lines.unwrap()[0];
         assert!(line.contains("very-..."), "{line:?}");
         assert!(!line.contains("very-secret-content"), "only prefix shown");
@@ -1420,13 +1531,22 @@ mod tests {
             c.secrets.rofi_display = "full".into();
         });
         let _ = secret(d.capture(b"the-whole-secret".to_vec(), true));
-        let resp = handle_request(&d, IpcRequest::List { format: "plain".into(), limit: None });
+        let resp = handle_request(
+            &d,
+            IpcRequest::List {
+                format: "plain".into(),
+                limit: None,
+            },
+        );
         assert!(resp.lines.unwrap()[0].contains("the-whole-secret"));
     }
 
     #[test]
     fn mime_mapping() {
-        assert!(matches!(mime_for_ext("txt"), wl_clipboard_rs::copy::MimeType::Text));
+        assert!(matches!(
+            mime_for_ext("txt"),
+            wl_clipboard_rs::copy::MimeType::Text
+        ));
         assert_eq!(
             mime_for_ext("png"),
             wl_clipboard_rs::copy::MimeType::Specific("image/png".into())
@@ -1444,7 +1564,10 @@ mod tests {
             "text/plain".to_string(),
             "text/plain;charset=utf-8".to_string(),
         ];
-        assert_eq!(pick_mime(&mimes).as_deref(), Some("text/plain;charset=utf-8"));
+        assert_eq!(
+            pick_mime(&mimes).as_deref(),
+            Some("text/plain;charset=utf-8")
+        );
         let mimes = vec!["image/png".to_string(), HINT_MIME.to_string()];
         assert_eq!(pick_mime(&mimes).as_deref(), Some("image/png"));
         assert_eq!(pick_mime(&[]), None);
@@ -1480,14 +1603,19 @@ mod socket_tests {
         let (_dir, daemon) = super::tests::test_daemon();
         daemon.capture(b"foobar blubb bar".to_vec(), true);
 
-        let resp = roundtrip(Arc::clone(&daemon), &IpcRequest::List {
-            format: "nul".into(),
-            limit: None,
-        });
+        let resp = roundtrip(
+            Arc::clone(&daemon),
+            &IpcRequest::List {
+                format: "nul".into(),
+                limit: None,
+            },
+        );
 
         let lines = resp.lines.expect("list response carries lines");
         assert!(
-            lines.iter().any(|l| l.contains("[secret") && l.contains("info\x1fs1")),
+            lines
+                .iter()
+                .any(|l| l.contains("[secret") && l.contains("info\x1fs1")),
             "secret row missing: {lines:?}"
         );
     }

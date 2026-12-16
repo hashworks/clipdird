@@ -172,7 +172,11 @@ impl HashRing {
 /// Lightweight metadata for streaming listings: size from stat, preview from
 /// a bounded prefix read (text entries only), full hash only when requested
 /// (`json` output). Never touches the RAM cache or the dedup ring.
-pub fn light_meta(store: &Path, name: &crate::store::EntryName, want_hash: bool) -> Option<EntryMeta> {
+pub fn light_meta(
+    store: &Path,
+    name: &crate::store::EntryName,
+    want_hash: bool,
+) -> Option<EntryMeta> {
     use std::io::Read;
     let path = store.join(name.file_name());
     let md = fs::metadata(&path).ok()?;
@@ -185,7 +189,11 @@ pub fn light_meta(store: &Path, name: &crate::store::EntryName, want_hash: bool)
     } else {
         Vec::new()
     };
-    let hash = if want_hash { hash_bytes(&fs::read(&path).ok()?) } else { [0u8; 16] };
+    let hash = if want_hash {
+        hash_bytes(&fs::read(&path).ok()?)
+    } else {
+        [0u8; 16]
+    };
     Some(EntryMeta {
         us: name.us,
         ext: name.ext.clone(),
@@ -287,7 +295,10 @@ impl Index {
                     idx.map.insert(meta.us, meta);
                 }
                 Err(e) => {
-                    eprintln!("clipdird: skipping unreadable entry {}: {e}", name.file_name());
+                    eprintln!(
+                        "clipdird: skipping unreadable entry {}: {e}",
+                        name.file_name()
+                    );
                 }
             }
         }
@@ -316,7 +327,9 @@ impl Index {
             .collect();
         let mut done = 0;
         for name in names {
-            let Ok(bytes) = fs::read(store.join(name.file_name())) else { continue };
+            let Ok(bytes) = fs::read(store.join(name.file_name())) else {
+                continue;
+            };
             let hash = hash_bytes(&bytes);
             if let Some(meta) = self.map.get_mut(&name.us) {
                 meta.hash = hash;
@@ -447,9 +460,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path();
         let mut i = idx(10);
-        let m1 = ingest(store, &mut i, b"dup content", 1024).unwrap().unwrap();
+        let m1 = ingest(store, &mut i, b"dup content", 1024)
+            .unwrap()
+            .unwrap();
         let m2 = ingest(store, &mut i, b"other", 1024).unwrap().unwrap();
-        let m3 = ingest(store, &mut i, b"dup content", 1024).unwrap().unwrap();
+        let m3 = ingest(store, &mut i, b"dup content", 1024)
+            .unwrap()
+            .unwrap();
         assert_eq!(i.len(), 2);
         assert_ne!(m1.us, m3.us, "fresh capture gets a new timestamp");
         assert_ne!(m1.us, m2.us);
@@ -462,7 +479,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut i = idx(10);
         assert!(ingest(dir.path(), &mut i, b"", 1024).unwrap().is_none());
-        assert!(ingest(dir.path(), &mut i, b"   \n\t", 1024).unwrap().is_none());
+        assert!(
+            ingest(dir.path(), &mut i, b"   \n\t", 1024)
+                .unwrap()
+                .is_none()
+        );
         assert!(ingest(dir.path(), &mut i, &[0u8; 2049], 2048).is_err());
     }
 
@@ -484,8 +505,13 @@ mod tests {
     #[test]
     fn preview_is_single_line_sanitized() {
         let m = load_meta(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("nonexistent").as_path(),
-            &EntryName { us: 0, ext: "txt".into() },
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("nonexistent")
+                .as_path(),
+            &EntryName {
+                us: 0,
+                ext: "txt".into(),
+            },
             false,
         );
         assert!(m.is_err()); // load_meta needs a real file; preview tested via ingest below

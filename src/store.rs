@@ -185,15 +185,15 @@ mod tests {
     #[test]
     fn entry_name_rejects() {
         for bad in [
-            "17971042062247.png",     // 14 digits
-            "179710420622470.png",    // 15 digits
-            "17971042062247000.png",  // 17 digits
-            "x797104206224700.png",   // non-digit
-            "1797104206224.png",      // 13 digits: legacy ms format dropped
+            "17971042062247.png",    // 14 digits
+            "179710420622470.png",   // 15 digits
+            "17971042062247000.png", // 17 digits
+            "x797104206224700.png",  // non-digit
+            "1797104206224.png",     // 13 digits: legacy ms format dropped
             "1738990467123.png",
-            "1797104206224700",       // no ext
-            "1797104206224700.",      // empty ext
-            ".tmp.123.abc.tmp",       // not a timestamp stem
+            "1797104206224700",         // no ext
+            "1797104206224700.",        // empty ext
+            ".tmp.123.abc.tmp",         // not a timestamp stem
             "1797104206224700.PNG.txt", // multi-dot: stem+first-ext rule keeps this out
         ] {
             assert!(EntryName::parse(bad).is_none(), "{bad} should not parse");
@@ -253,9 +253,13 @@ mod tests {
     fn collision_bumps_us() {
         let dir = tempdir();
         let p1 = write_entry(dir.path(), b"one").unwrap();
-        let us1 = EntryName::parse(p1.file_name().unwrap().to_str().unwrap()).unwrap().us;
+        let us1 = EntryName::parse(p1.file_name().unwrap().to_str().unwrap())
+            .unwrap()
+            .us;
         let p2 = write_entry(dir.path(), b"two").unwrap();
-        let us2 = EntryName::parse(p2.file_name().unwrap().to_str().unwrap()).unwrap().us;
+        let us2 = EntryName::parse(p2.file_name().unwrap().to_str().unwrap())
+            .unwrap()
+            .us;
         assert!(us2 >= us1);
         assert_ne!(p1, p2);
     }

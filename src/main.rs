@@ -192,7 +192,11 @@ fn list_cmd(cfg: &Config, format: &str, limit: Option<usize>) -> anyhow::Result<
         limit,
     };
     match daemon::request(&daemon::socket_path(), &req) {
-        Ok(IpcResponse { lines: Some(lines), ok: true, .. }) => {
+        Ok(IpcResponse {
+            lines: Some(lines),
+            ok: true,
+            ..
+        }) => {
             for l in lines {
                 println!("{l}");
             }
@@ -235,7 +239,10 @@ fn offline_list(cfg: &Config, format: &str, limit: Option<usize>) -> anyhow::Res
 }
 
 fn select_cmd(id: &str) -> anyhow::Result<()> {
-    let resp = daemon::request(&daemon::socket_path(), &IpcRequest::Select { id: id.into() })?;
+    let resp = daemon::request(
+        &daemon::socket_path(),
+        &IpcRequest::Select { id: id.into() },
+    )?;
     match resp {
         IpcResponse { ok: true, .. } => {
             println!("pasted ✓");
@@ -329,7 +336,9 @@ fn workers(jobs: usize) -> usize {
 }
 
 fn available_parallelism() -> usize {
-    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
 }
 
 /// OCR spawns heavy subprocesses (tesseract): cap parallelism at cpus/4.
@@ -358,7 +367,11 @@ fn maintenance_cmd(cfg: &Config, cmd: MaintenanceCmd) -> anyhow::Result<()> {
                 "{} files scanned, {} matches{}",
                 r.entries,
                 r.matches.len(),
-                if apply { " purged" } else { " (dry run, use --apply)" }
+                if apply {
+                    " purged"
+                } else {
+                    " (dry run, use --apply)"
+                }
             );
             for f in &r.matches {
                 println!("  {f}");
@@ -371,7 +384,16 @@ fn maintenance_cmd(cfg: &Config, cmd: MaintenanceCmd) -> anyhow::Result<()> {
         MaintenanceCmd::Dedupe { apply } => {
             let store = ensure_store(cfg, apply)?;
             let r = dedupe(&store, apply)?;
-            println!("{} entries, {} duplicates{}", r.entries, r.duplicates.len(), if apply { " removed" } else { " found (dry run, use --apply)" });
+            println!(
+                "{} entries, {} duplicates{}",
+                r.entries,
+                r.duplicates.len(),
+                if apply {
+                    " removed"
+                } else {
+                    " found (dry run, use --apply)"
+                }
+            );
             for (removed, kept) in &r.duplicates {
                 println!("  {removed} (duplicate of {kept})");
             }
@@ -383,16 +405,34 @@ fn maintenance_cmd(cfg: &Config, cmd: MaintenanceCmd) -> anyhow::Result<()> {
         MaintenanceCmd::SecretScan { apply, json, jobs } => {
             let store = ensure_store(cfg, false)?;
             let engine = maintenance::engine_from_config(cfg)?;
-            let r = secret_scan(&store, &engine, &cfg.secrets.allow_hashes, workers(jobs), apply)?;
+            let r = secret_scan(
+                &store,
+                &engine,
+                &cfg.secrets.allow_hashes,
+                workers(jobs),
+                apply,
+            )?;
             if json {
                 let findings: Vec<_> = r
                     .findings
                     .iter()
                     .map(|(f, rules)| serde_json::json!({"file": f, "rules": rules}))
                     .collect();
-                println!("{}", serde_json::json!({"entries": r.entries, "findings": findings}));
+                println!(
+                    "{}",
+                    serde_json::json!({"entries": r.entries, "findings": findings})
+                );
             } else {
-                println!("{} entries scanned, {} with secret findings{}", r.entries, r.findings.len(), if apply { " (purged)" } else { " (dry run, use --apply)" });
+                println!(
+                    "{} entries scanned, {} with secret findings{}",
+                    r.entries,
+                    r.findings.len(),
+                    if apply {
+                        " (purged)"
+                    } else {
+                        " (dry run, use --apply)"
+                    }
+                );
                 for (f, rules) in &r.findings {
                     println!("  {f}: {}", rules.join(", "));
                 }
@@ -418,7 +458,12 @@ fn maintenance_cmd(cfg: &Config, cmd: MaintenanceCmd) -> anyhow::Result<()> {
         MaintenanceCmd::Prune { apply } => {
             let store = ensure_store(cfg, apply)?;
             let r = prune(&store, cfg.store.max_entries, cfg.store.max_age_days, apply)?;
-            println!("{} entries, {} removed{}", r.entries, r.removed.len(), if apply { "" } else { " (dry run, use --apply)" });
+            println!(
+                "{} entries, {} removed{}",
+                r.entries,
+                r.removed.len(),
+                if apply { "" } else { " (dry run, use --apply)" }
+            );
             for f in &r.removed {
                 println!("  {f}");
             }
@@ -447,7 +492,9 @@ fn watch(primary: bool, peek: usize) -> anyhow::Result<()> {
             let mut pw = match Watcher::new(ClipboardType::Primary, Seat::Unspecified) {
                 Ok(w) => w,
                 Err(e) => {
-                    tracing::error!("primary watcher: {e} (needs ext-data-control or wlr-data-control v2)");
+                    tracing::error!(
+                        "primary watcher: {e} (needs ext-data-control or wlr-data-control v2)"
+                    );
                     return;
                 }
             };

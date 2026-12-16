@@ -154,7 +154,11 @@ mod tests {
     fn hit_and_clone() {
         let (dir, mut c) = setup(4, 1 << 20);
         put_file(dir.path(), 1000, b"alpha");
-        c.put(1000, b"alpha".to_vec(), &dir.path().join("0000000001000.txt"));
+        c.put(
+            1000,
+            b"alpha".to_vec(),
+            &dir.path().join("0000000001000.txt"),
+        );
         assert_eq!(c.get(1000).as_deref(), Some(b"alpha".as_slice()));
     }
 
@@ -197,11 +201,23 @@ mod tests {
     fn byte_cap_evicts() {
         let (dir, mut c) = setup(10, 10); // tiny cap: ~2 entries of 5 bytes
         put_file(dir.path(), 1000, b"12345");
-        c.put(1000, b"12345".to_vec(), &dir.path().join("0000000001000.txt"));
+        c.put(
+            1000,
+            b"12345".to_vec(),
+            &dir.path().join("0000000001000.txt"),
+        );
         put_file(dir.path(), 2000, "67890".as_bytes());
-        c.put(2000, b"67890".to_vec(), &dir.path().join("0000000002000.txt"));
+        c.put(
+            2000,
+            b"67890".to_vec(),
+            &dir.path().join("0000000002000.txt"),
+        );
         put_file(dir.path(), 3000, b"abcde");
-        c.put(3000, b"abcde".to_vec(), &dir.path().join("0000000003000.txt"));
+        c.put(
+            3000,
+            b"abcde".to_vec(),
+            &dir.path().join("0000000003000.txt"),
+        );
         assert!(c.used_bytes() <= 10);
         assert!(c.len() < 3);
     }
@@ -210,7 +226,11 @@ mod tests {
     fn oversized_entry_never_cached() {
         let (dir, mut c) = setup(4, 4);
         put_file(dir.path(), 1000, b"too big for cap");
-        c.put(1000, b"too big for cap".to_vec(), &dir.path().join("0000000001000.txt"));
+        c.put(
+            1000,
+            b"too big for cap".to_vec(),
+            &dir.path().join("0000000001000.txt"),
+        );
         assert_eq!(c.len(), 0);
     }
 
@@ -218,14 +238,22 @@ mod tests {
     fn changed_file_invalidates() {
         let (dir, mut c) = setup(4, 1 << 20);
         put_file(dir.path(), 1000, b"version one");
-        c.put(1000, b"version one".to_vec(), &dir.path().join("0000000001000.txt"));
+        c.put(
+            1000,
+            b"version one".to_vec(),
+            &dir.path().join("0000000001000.txt"),
+        );
         assert!(c.get(1000).is_some());
 
         // Sync tool rewrites the file: new size AND new mtime/inode.
         put_file(dir.path(), 1000, b"version two, longer");
         assert!(c.get(1000).is_none(), "stale bytes must not serve");
         // Re-put reflects the new state.
-        c.put(1000, b"version two, longer".to_vec(), &dir.path().join("0000000001000.txt"));
+        c.put(
+            1000,
+            b"version two, longer".to_vec(),
+            &dir.path().join("0000000001000.txt"),
+        );
         assert_eq!(
             c.get(1000).as_deref(),
             Some(b"version two, longer".as_slice())
